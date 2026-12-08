@@ -1,13 +1,16 @@
-"""Pygame application: menus, lobby, input, networking glue and rendering."""
+"""Pygame application: menus, relay lobby, input, networking glue and rendering."""
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import queue
+import random
 import socket
 import threading
 import time
+from pathlib import Path
 
 import pygame
 
@@ -15,6 +18,7 @@ from client import render
 from client.net import NetClient
 from shared.config import (
     DEFAULT_PORT,
+    DEFAULT_RELAY,
     FPS,
     INPUT_SEND_INTERVAL,
     INTERP_DELAY,
@@ -22,7 +26,45 @@ from shared.config import (
     WINDOW_W,
 )
 from shared.level import MAP_ROWS, Level, parse_level
-from server.net import GameServer
+from server.net import RelayServer
+
+
+# --------------------------------------------------------------------- config
+CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "VaultEscape"
+CONFIG_PATH = CONFIG_DIR / "config.json"
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(data: dict) -> None:
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def random_room() -> str:
+    return "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=5))
+
+
+def normalize_room(value: str) -> str:
+    text = "".join(ch for ch in value.strip().upper() if ch.isalnum() or ch in "-_")
+    return text[:12]
+
+
+def parse_relay(value: str, default_port: int) -> tuple[str, int]:
+    raw = value.strip() or "127.0.0.1"
+    if raw.count(":") == 1:
+        host_part, port_part = raw.rsplit(":", 1)
+        if port_part.isdigit() and 0 < int(port_part) < 65536:
+            return (host_part or "127.0.0.1"), int(port_part)
+    return raw, default_port
 
 
 def get_local_ip() -> str:
@@ -50,11 +92,12 @@ def make_fonts() -> dict:
 class App:
     def __init__(self, port: int = DEFAULT_PORT, name: str | None = None) -> None:
         pygame.init()
-        pygame.display.set_caption("Vault Escape — 2-player co-op")
+        pygame.display.set_caption("Vault Escape — relay co-op")
         self.screen = pygame.display.set_mode((WINDOW_W, WINDOW_H))
         self.clock = pygame.time.Clock()
         self.fonts = make_fonts()
 
+        config = load_config()
         self.port = port
         self.name = (name or os.environ.get("USERNAME") or "Player")[:16]
         self.running = True
@@ -62,16 +105,27 @@ class App:
         self.state = "menu"
         self.menu_index = 0
         self.menu_rects: list[tuple[pygame.Rect, str]] = []
-        self.ip_text = "127.0.0.1"
+
+        self.relay_text = str(
+            config.get("relay") or DEFAULT_RELAY or f"127.0.0.1:{port}"
+        )
+        self.room_text = normalize_room(str(config.get("room") or random_room())) or random_room()
+        self.field = 0  # 0 = relay address, 1 = room code
+        self.relay_error = ""
+
         self.connect_target = ""
+        self.connect_port = port
+        self.connect_room = ""
         self.connect_started = 0.0
         self.cancel_connect = False
+        self.connect_gen = 0
         self.connect_queue: queue.Queue = queue.Queue()
 
         self.net: NetClient | None = None
-        self.server: GameServer | None = None
-        self.is_host = False
+        self.server: RelayServer | None = None
+        self.is_local_relay = False
         self.local_ip = "127.0.0.1"
+        self.room_code = ""
         self.level: Level = parse_level(MAP_ROWS)
 
         self.result: str | None = None
@@ -81,35 +135,60 @@ class App:
         self.last_input_at = 0.0
 
     # ------------------------------------------------------------------ setup
-    def start_host(self) -> None:
-        server = GameServer(host="0.0.0.0", port=self.port)
+    def connect_online(self) -> None:
+        room = normalize_room(self.room_text)
+        if not room:
+            self.relay_error = "Enter a room code so you and your partner meet up."
+            self.state = "online"
+            return
+        self.room_text = room
+        host, port = parse_relay(self.relay_text, self.port)
+        self.relay_text = f"{host}:{port}"
+        save_config({"relay": self.relay_text, "room": self.room_text})
+        self.begin_connect(host, port, room)
+
+    def start_local_relay(self) -> None:
+        room = normalize_room(self.room_text) or random_room()
+        self.room_text = room
+        server = RelayServer(host="0.0.0.0", port=self.port)
         try:
             server.start()
         except OSError as error:
             server.stop()
-            self.show_error(f"Could not host on port {self.port}.\n{error}")
+            self.show_error(f"Could not host a relay on port {self.port}.\n{error}")
             return
         self.server = server
         self.port = server.port
-        self.is_host = True
+        self.is_local_relay = True
         self.local_ip = get_local_ip()
-        self.begin_connect("127.0.0.1")
+        self.relay_text = f"127.0.0.1:{self.port}"
+        save_config({"relay": self.relay_text, "room": self.room_text})
+        self.begin_connect("127.0.0.1", self.port, room, local=True)
 
-    def begin_connect(self, host: str) -> None:
+    def begin_connect(self, host: str, port: int, room: str, local: bool = False) -> None:
         self.connect_target = host
+        self.connect_port = port
+        self.connect_room = room
+        self.room_code = room
+        self.is_local_relay = local
+        self.relay_error = ""
         self.cancel_connect = False
         self.state = "connecting"
         self.connect_started = time.perf_counter()
-        threading.Thread(target=self._connect_worker, args=(host,), daemon=True).start()
+        self.connect_gen += 1
+        generation = self.connect_gen
+        threading.Thread(
+            target=self._connect_worker, args=(host, port, room, generation), daemon=True
+        ).start()
 
-    def _connect_worker(self, host: str) -> None:
+    def _connect_worker(self, host: str, port: int, room: str, generation: int) -> None:
         try:
             net = NetClient()
-            net.connect(host, self.port, timeout=5.0)
-            net.hello(self.name)
-            self.connect_queue.put(("ok", net))
+            net.connect(host, port, timeout=6.0)
+            net.join(room, self.name)
+            self.connect_queue.put((generation, "ok", net))
         except OSError as error:
-            self.connect_queue.put(("err", str(error)))
+            self.connect_queue.put((generation, "err", str(error)))
 
     def leave_to_menu(self) -> None:
         if self.net is not None:
@@ -118,8 +197,9 @@ class App:
         if self.server is not None:
             self.server.stop()
             self.server = None
-        self.is_host = False
+        self.is_local_relay = False
         self.result = None
+        self.room_code = ""
         self.menu_index = 0
         self.state = "menu"
 
@@ -129,6 +209,15 @@ class App:
 
     def toast(self, message: str) -> None:
         self.toasts.append([message, time.perf_counter() + 2.8])
+
+    def _drop_connection(self) -> None:
+        if self.net is not None:
+            self.net.close()
+            self.net = None
+        if self.server is not None:
+            self.server.stop()
+            self.server = None
+        self.is_local_relay = False
 
     # ------------------------------------------------------------------- loop
     def run(self) -> None:
@@ -166,42 +255,42 @@ class App:
             elif key in (pygame.K_DOWN, pygame.K_s):
                 self.menu_index = (self.menu_index + 1) % 3
             elif key in (pygame.K_RETURN, pygame.K_SPACE, pygame.K_KP_ENTER):
-                self.activate_menu(("host", "join", "quit")[self.menu_index])
+                self.activate_menu(("online", "host", "quit")[self.menu_index])
             elif key == pygame.K_ESCAPE:
                 self.running = False
+            elif key == pygame.K_o:
+                self.activate_menu("online")
             elif key == pygame.K_h:
                 self.activate_menu("host")
-            elif key == pygame.K_j:
-                self.activate_menu("join")
             return
 
-        if self.state == "join":
+        if self.state == "online":
             if key == pygame.K_ESCAPE:
                 self.state = "menu"
+            elif key == pygame.K_TAB:
+                self.field = 1 - self.field
             elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                raw = self.ip_text.strip() or "127.0.0.1"
-                target = raw
-                if raw.count(":") == 1:
-                    host_part, port_part = raw.rsplit(":", 1)
-                    if port_part.isdigit() and 0 < int(port_part) < 65536:
-                        target = host_part or "127.0.0.1"
-                        self.port = int(port_part)
-                self.begin_connect(target)
+                self.connect_online()
+            elif key == pygame.K_r and self.field == 1:
+                self.room_text = random_room()
             elif key == pygame.K_BACKSPACE:
-                self.ip_text = self.ip_text[:-1]
-            elif event.unicode and (event.unicode.isprintable()) and len(self.ip_text) < 40:
-                if event.unicode not in ("\r", "\n", "\t"):
-                    self.ip_text += event.unicode
+                if self.field == 0:
+                    self.relay_text = self.relay_text[:-1]
+                else:
+                    self.room_text = self.room_text[:-1]
+            elif event.unicode and event.unicode.isprintable():
+                if self.field == 0 and len(self.relay_text) < 64:
+                    self.relay_text += event.unicode
+                elif self.field == 1 and len(self.room_text) < 12:
+                    self.room_text = normalize_room(self.room_text + event.unicode.upper())
             return
 
         if self.state == "connecting":
             if key == pygame.K_ESCAPE:
                 self.cancel_connect = True
-                if self.server is not None:
-                    self.server.stop()
-                    self.server = None
-                self.is_host = False
-                self.state = "menu"
+                self._drop_connection()
+                self.relay_error = "Connection cancelled."
+                self.state = "online"
             return
 
         if self.state == "lobby":
@@ -228,21 +317,26 @@ class App:
                 self.leave_to_menu()
 
     def activate_menu(self, action: str) -> None:
-        if action == "host":
-            self.start_host()
-        elif action == "join":
-            self.state = "join"
+        if action == "online":
+            self.relay_error = ""
+            self.field = 0
+            self.state = "online"
+        elif action == "host":
+            self.start_local_relay()
         elif action == "quit":
             self.running = False
 
     # --------------------------------------------------------------- network
     def poll_network(self, now: float) -> None:
-        # Result of a background connect attempt.
         while True:
             try:
-                kind, payload = self.connect_queue.get_nowait()
+                generation, kind, payload = self.connect_queue.get_nowait()
             except queue.Empty:
                 break
+            if generation != self.connect_gen:
+                if kind == "ok":
+                    payload.close()
+                continue
             if self.cancel_connect:
                 if kind == "ok":
                     payload.close()
@@ -251,11 +345,11 @@ class App:
                 self.net = payload
                 self.connect_started = time.perf_counter()
             else:
-                if self.server is not None:
-                    self.server.stop()
-                    self.server = None
-                self.is_host = False
-                self.show_error(f"Could not connect to {self.connect_target}:{self.port}\n{payload}")
+                self._drop_connection()
+                self.relay_error = (
+                    f"Could not reach {self.connect_target}:{self.connect_port}\n{payload}"
+                )
+                self.state = "online"
 
         net = self.net
         if net is None:
@@ -263,14 +357,16 @@ class App:
 
         for message in net.pop_control():
             mtype = message.get("type")
-            if mtype == "welcome":
+            if mtype == "joined":
                 rows = message.get("rows") or MAP_ROWS
                 try:
                     self.level = parse_level(rows)
                 except Exception:
                     self.level = parse_level(MAP_ROWS)
-                self.state = "lobby"
+                self.room_code = message.get("room") or self.connect_room
+                self.relay_error = ""
                 self.result = None
+                self.state = "lobby"
             elif mtype == "start":
                 rows = message.get("rows")
                 if rows:
@@ -285,10 +381,17 @@ class App:
             elif mtype == "gameover":
                 self.result = message.get("result")
             elif mtype == "error":
-                self.show_error(message.get("message", "Server error"))
+                self._drop_connection()
+                self.relay_error = message.get("message", "Server error")
+                self.state = "online"
             elif mtype == "__closed__":
-                if self.state not in ("menu", "error"):
-                    self.error_message = "The connection to the host was closed."
+                if self.state == "connecting":
+                    self._drop_connection()
+                    self.relay_error = "The relay closed the connection."
+                    self.state = "online"
+                elif self.state not in ("menu", "online", "error"):
+                    self._drop_connection()
+                    self.error_message = "The connection to the relay was closed."
                     self.state = "disconnected"
 
         for event in net.pop_events():
@@ -306,24 +409,44 @@ class App:
             elif name == "lost":
                 self.toast("Time ran out.")
 
-        if self.state == "connecting" and now - self.connect_started > 6.0:
-            self.show_error("No response from the server (timed out).")
+        if self.state == "connecting" and now - self.connect_started > 8.0:
+            self._drop_connection()
+            self.relay_error = "The relay did not answer (timed out)."
+            self.state = "online"
 
     def update(self, now: float) -> None:
         self.toasts = [t for t in self.toasts if t[1] > now]
 
-        if self.state == "playing" and self.net is not None:
+        net = self.net
+        if net is None:
+            return
+
+        if self.state == "playing":
             self.send_controls(now)
-            newest = self.net.newest()
-            if newest is not None:
-                phase = newest.get("phase")
-                if phase in ("won", "lost"):
-                    self.result = phase
-                    self.state = "result"
-                    self.net.send_input(0, 0)
-                elif phase == "lobby":
-                    self.state = "lobby"
-                    self.net.send_input(0, 0)
+        elif self.state not in ("lobby", "result"):
+            return
+
+        newest = net.newest()
+        if newest is None:
+            return
+        phase = newest.get("phase")
+
+        if phase in ("won", "lost"):
+            if self.state != "result":
+                self.result = phase
+                self.state = "result"
+                net.send_input(0, 0)
+        elif phase == "playing":
+            if self.state != "playing":
+                self.result = None
+                self.state = "playing"
+                self.last_input = (99, 99)
+                self.toast("GO!  Find all keycards.")
+        elif phase == "lobby":
+            if self.state != "lobby":
+                self.result = None
+                self.state = "lobby"
+                net.send_input(0, 0)
 
     def send_controls(self, now: float) -> None:
         pressed = pygame.key.get_pressed()
@@ -345,8 +468,8 @@ class App:
     def draw(self, now: float) -> None:
         if self.state == "menu":
             self.draw_menu(now)
-        elif self.state == "join":
-            self.draw_join(now)
+        elif self.state == "online":
+            self.draw_online(now)
         elif self.state == "connecting":
             self.draw_connecting(now)
         elif self.state == "lobby":
@@ -381,27 +504,27 @@ class App:
             self.fonts["title"],
             "VAULT ESCAPE",
             (int(120 + 100 * pulse), 235, 255),
-            (cx, 150),
+            (cx, 138),
             center=True,
         )
         render._text(
             self.screen,
             self.fonts["small"],
-            "2-player online co-op  ·  find 3 keycards  ·  escape together",
+            "Relay-based 2-player co-op  ·  both players connect out  ·  no port forwarding",
             render.MUTED,
-            (cx, 208),
+            (cx, 196),
             center=True,
         )
 
         options = [
-            ("HOST GAME", "host"),
-            ("JOIN GAME", "join"),
+            ("PLAY ONLINE", "online"),
+            ("HOST LOCAL RELAY", "host"),
             ("QUIT", "quit"),
         ]
         self.menu_rects = []
         for index, (label, action) in enumerate(options):
-            rect = pygame.Rect(0, 0, 320, 58)
-            rect.center = (cx, 300 + index * 74)
+            rect = pygame.Rect(0, 0, 360, 58)
+            rect.center = (cx, 292 + index * 72)
             self.menu_rects.append((rect, action))
             selected = index == self.menu_index
             if selected:
@@ -424,56 +547,113 @@ class App:
             self.fonts["small"],
             "W / S or mouse to choose   ·   Enter to select",
             render.MUTED,
-            (cx, 545),
+            (cx, 520),
             center=True,
         )
         render._text(
             self.screen,
             self.fonts["small"],
-            "Move: WASD / Arrows      Start: Space      Leave: Esc",
+            "Online needs a relay host:  VaultEscape.exe --relay --port 5555",
+            (110, 150, 175),
+            (cx, 560),
+            center=True,
+        )
+        render._text(
+            self.screen,
+            self.fonts["small"],
+            "Move: WASD / Arrows   ·   Start: Space   ·   Leave: Esc",
             render.MUTED,
-            (cx, 580),
+            (cx, 590),
             center=True,
         )
 
-    def draw_join(self, now: float) -> None:
+    def draw_field(
+        self, rect: pygame.Rect, label: str, value: str, focused: bool, now: float
+    ) -> None:
+        render._text(
+            self.screen, self.fonts["small"], label, render.MUTED, (rect.left, rect.top - 26)
+        )
+        pygame.draw.rect(self.screen, (18, 22, 31), rect, border_radius=8)
+        pygame.draw.rect(
+            self.screen,
+            (90, 210, 255) if focused else (52, 60, 80),
+            rect,
+            2,
+            border_radius=8,
+        )
+        caret = "|" if focused and int(now * 2) % 2 == 0 else ""
+        image = self.fonts["big"].render(value + caret, True, render.TEXT)
+        self.screen.blit(image, (rect.left + 16, rect.centery - image.get_height() // 2))
+
+    def draw_online(self, now: float) -> None:
         self.draw_background(now)
         cx = WINDOW_W // 2
-        render._text(self.screen, self.fonts["title"], "JOIN GAME", render.TEXT, (cx, 160), center=True)
+        render._text(
+            self.screen, self.fonts["title"], "PLAY ONLINE", render.TEXT, (cx, 88), center=True
+        )
         render._text(
             self.screen,
-            self.fonts["normal"],
-            "Enter the host's IP address",
+            self.fonts["small"],
+            "Both players must enter the same relay address and room code.",
             render.MUTED,
-            (cx, 240),
+            (cx, 132),
             center=True,
         )
 
-        box = pygame.Rect(0, 0, 520, 64)
-        box.center = (cx, 320)
-        pygame.draw.rect(self.screen, (18, 22, 31), box, border_radius=8)
-        pygame.draw.rect(self.screen, (90, 210, 255), box, 2, border_radius=8)
-        caret = "|" if int(now * 2) % 2 == 0 else " "
-        label = self.fonts["big"].render(self.ip_text + caret, True, render.TEXT)
-        self.screen.blit(
-            label,
-            (box.left + 18, box.centery - label.get_height() // 2),
+        relay_rect = pygame.Rect(0, 0, 660, 62)
+        relay_rect.center = (cx, 218)
+        room_rect = pygame.Rect(0, 0, 660, 62)
+        room_rect.center = (cx, 324)
+
+        self.draw_field(
+            relay_rect,
+            "RELAY ADDRESS  (host:port)",
+            self.relay_text,
+            self.field == 0,
+            now,
+        )
+        self.draw_field(
+            room_rect,
+            "ROOM CODE  (share this with your partner)",
+            self.room_text,
+            self.field == 1,
+            now,
         )
 
         render._text(
             self.screen,
             self.fonts["small"],
-            "The host's lobby screen shows their IP. Tip: you can type IP:PORT for a custom port.",
+            "Tab switches fields   ·   R = new random room code   ·   Enter = connect   ·   Esc = back",
             render.MUTED,
-            (cx, 380),
+            (cx, 388),
             center=True,
         )
         render._text(
             self.screen,
-            self.fonts["normal"],
-            "Enter to connect    ·    Esc to go back",
+            self.fonts["small"],
+            "The relay host runs:  VaultEscape.exe --relay --port 5555",
+            (110, 150, 175),
+            (cx, 420),
+            center=True,
+        )
+
+        if self.relay_error:
+            for index, line in enumerate(self.relay_error.split("\n")):
+                render._text(
+                    self.screen,
+                    self.fonts["normal"],
+                    line,
+                    render.DANGER,
+                    (cx, 465 + index * 30),
+                    center=True,
+                )
+
+        render._text(
+            self.screen,
+            self.fonts["small"],
+            "Tip: HOST LOCAL RELAY runs a relay + joins it. On a LAN, share that address.",
             render.MUTED,
-            (cx, 470),
+            (cx, 560),
             center=True,
         )
 
@@ -484,81 +664,95 @@ class App:
         render._text(
             self.screen,
             self.fonts["big"],
-            f"Connecting to {self.connect_target}:{self.port}{dots}",
+            f"Connecting to {self.connect_target}:{self.connect_port}{dots}",
             render.TEXT,
-            (cx, WINDOW_H // 2 - 20),
+            (cx, WINDOW_H // 2 - 40),
             center=True,
         )
         render._text(
-            self.screen, self.fonts["small"], "Esc to cancel", render.MUTED, (cx, WINDOW_H // 2 + 40), center=True
+            self.screen,
+            self.fonts["normal"],
+            f"Joining room {self.connect_room}",
+            (140, 225, 255),
+            (cx, WINDOW_H // 2 + 16),
+            center=True,
+        )
+        render._text(
+            self.screen,
+            self.fonts["small"],
+            "Esc to cancel",
+            render.MUTED,
+            (cx, WINDOW_H // 2 + 64),
+            center=True,
         )
 
     def draw_lobby(self, now: float) -> None:
         snap = self.net.newest() if self.net else None
         if snap is not None:
-            render.draw_world(self.screen, self.level, snap, self.net.player_id if self.net else None, now)
+            render.draw_world(
+                self.screen, self.level, snap, self.net.player_id if self.net else None, now
+            )
         else:
             self.draw_background(now)
 
         overlay = pygame.Surface((WINDOW_W, WINDOW_H), pygame.SRCALPHA)
-        overlay.fill((6, 8, 12, 175))
+        overlay.fill((6, 8, 12, 182))
         self.screen.blit(overlay, (0, 0))
 
         cx = WINDOW_W // 2
         players = snap.get("players", []) if snap else []
         count = len(players)
 
-        render._text(self.screen, self.fonts["title"], "VAULT ESCAPE", (140, 225, 255), (cx, 110), center=True)
+        render._text(
+            self.screen, self.fonts["title"], "VAULT ESCAPE", (140, 225, 255), (cx, 92), center=True
+        )
         status = "READY TO START" if count >= 2 else "WAITING FOR PARTNER"
         status_color = render.EXIT_READY if count >= 2 else render.GATE_BAR
-        render._text(self.screen, self.fonts["big"], status, status_color, (cx, 185), center=True)
+        render._text(self.screen, self.fonts["big"], status, status_color, (cx, 158), center=True)
 
-        # Player cards
         for index in range(2):
-            rect = pygame.Rect(0, 0, 300, 84)
-            rect.center = (cx - 165 + index * 330, 285)
+            rect = pygame.Rect(0, 0, 300, 78)
+            rect.center = (cx - 165 + index * 330, 242)
             pygame.draw.rect(self.screen, (18, 22, 31), rect, border_radius=10)
             pid = index + 1
             present = next((p for p in players if p["id"] == pid), None)
             color = render.PLAYER_COLORS[pid]
-            pygame.draw.rect(self.screen, color if present else (50, 56, 72), rect, 2, border_radius=10)
-            pygame.draw.circle(self.screen, color if present else (50, 56, 72), (rect.left + 40, rect.centery), 16)
-            name = present["name"] if present else "waiting..."
-            render._text(self.screen, self.fonts["normal"], f"P{pid}", render.TEXT, (rect.left + 70, rect.top + 14))
-            render._text(
+            pygame.draw.rect(
+                self.screen, color if present else (50, 56, 72), rect, 2, border_radius=10
+            )
+            pygame.draw.circle(
                 self.screen,
-                self.fonts["small"],
-                name[:18],
-                render.MUTED,
-                (rect.left + 70, rect.top + 46),
+                color if present else (50, 56, 72),
+                (rect.left + 38, rect.centery),
+                15,
+            )
+            name = present["name"] if present else "waiting..."
+            render._text(
+                self.screen, self.fonts["normal"], f"P{pid}", render.TEXT, (rect.left + 68, rect.top + 12)
+            )
+            render._text(
+                self.screen, self.fonts["small"], name[:18], render.MUTED, (rect.left + 68, rect.top + 43)
             )
 
-        if self.is_host:
-            render._text(
-                self.screen,
-                self.fonts["normal"],
-                f"Your IP: {self.local_ip}    Port: {self.port}",
-                (140, 225, 255),
-                (cx, 370),
-                center=True,
-            )
-            render._text(
-                self.screen,
-                self.fonts["small"],
-                "Tell your partner this IP, then they choose JOIN GAME.",
-                render.MUTED,
-                (cx, 405),
-                center=True,
-            )
+        # Relay + room details
+        if self.is_local_relay:
+            relay_line = f"LAN RELAY  {self.local_ip}:{self.port}"
+            hint = "Partner: PLAY ONLINE → that address + this room code."
         else:
-            render._text(
-                self.screen,
-                self.fonts["small"],
-                f"Connected to {self.connect_target}:{self.port}",
-                render.MUTED,
-                (cx, 380),
-                center=True,
-            )
+            relay_line = f"RELAY  {self.connect_target}:{self.connect_port}"
+            hint = "Partner: PLAY ONLINE → same relay + this room code."
+        render._text(
+            self.screen, self.fonts["small"], relay_line, (140, 225, 255), (cx, 318), center=True
+        )
+        render._text(
+            self.screen,
+            self.fonts["big"],
+            f"ROOM  {self.room_code}",
+            render.KEY,
+            (cx, 362),
+            center=True,
+        )
+        render._text(self.screen, self.fonts["small"], hint, render.MUTED, (cx, 404), center=True)
 
         if count >= 2:
             render._text(
@@ -566,16 +760,16 @@ class App:
                 self.fonts["normal"],
                 "Press SPACE to start the run",
                 render.TEXT,
-                (cx, 475),
+                (cx, 470),
                 center=True,
             )
         else:
             render._text(
                 self.screen,
                 self.fonts["small"],
-                "Player 2 joins from the main menu → JOIN GAME",
+                "Waiting for player 2 to join this room...",
                 render.MUTED,
-                (cx, 475),
+                (cx, 470),
                 center=True,
             )
         render._text(
@@ -621,7 +815,9 @@ class App:
         self.draw_background(time.perf_counter())
         cx = WINDOW_W // 2
         title = "DISCONNECTED" if self.state == "disconnected" else "OOPS"
-        render._text(self.screen, self.fonts["title"], title, render.DANGER, (cx, WINDOW_H // 2 - 80), center=True)
+        render._text(
+            self.screen, self.fonts["title"], title, render.DANGER, (cx, WINDOW_H // 2 - 80), center=True
+        )
         for index, line in enumerate(self.error_message.split("\n")):
             render._text(
                 self.screen,
@@ -655,12 +851,24 @@ class App:
             self.screen.blit(image, rect)
 
 
-def run_app(mode: str | None = None, host: str = "127.0.0.1", port: int = DEFAULT_PORT, name: str | None = None) -> None:
+def run_app(
+    mode: str | None = None,
+    relay: str = "127.0.0.1",
+    port: int = DEFAULT_PORT,
+    room: str = "",
+    name: str | None = None,
+) -> None:
     app = App(port=port, name=name)
-    if mode == "host":
-        app.start_host()
-    elif mode == "join":
-        app.begin_connect(host or "127.0.0.1")
+    if mode == "online":
+        if relay:
+            app.relay_text = relay
+        if room:
+            app.room_text = normalize_room(room)
+        app.connect_online()
+    elif mode == "host":
+        if room:
+            app.room_text = normalize_room(room)
+        app.start_local_relay()
 
     try:
         app.run()

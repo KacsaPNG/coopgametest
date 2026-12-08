@@ -36,6 +36,8 @@ class NetClient:
         self.sock: socket.socket | None = None
         self.player_id: int | None = None
         self.level_rows: list[str] | None = None
+        self.room: str | None = None
+        self.joined = False
         self.running = False
         self.connected = False
         self.error: str | None = None
@@ -90,8 +92,12 @@ class NetClient:
         now = time.perf_counter()
         with self._lock:
             if mtype == P.WELCOME:
+                self._control.append(message)
+            elif mtype == P.JOINED:
                 self.player_id = message.get("player_id")
                 self.level_rows = message.get("rows")
+                self.room = message.get("room")
+                self.joined = True
                 self._control.append(message)
             elif mtype == P.STATE:
                 self._snapshots.append((now, message))
@@ -117,6 +123,9 @@ class NetClient:
 
     def hello(self, name: str) -> None:
         self.send({"type": P.HELLO, "name": name})
+
+    def join(self, room: str, name: str) -> None:
+        self.send({"type": P.JOIN, "room": room, "name": name})
 
     def send_input(self, dx: float, dy: float) -> None:
         self.send({"type": P.INPUT, "dx": dx, "dy": dy})

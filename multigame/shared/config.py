@@ -18,5 +18,10 @@ WINDOW_W = 960
 WINDOW_H = 640
 FPS = 60
 
+# Relay
+# Optional: bake in a public relay address here (e.g. "vault.example.com:5555")
+# so players do not have to type it. Empty means the UI defaults to localhost.
+DEFAULT_RELAY = ""
+
 # Input throttle (client -> server)
 INPUT_SEND_INTERVAL = 1.0 / 30.0

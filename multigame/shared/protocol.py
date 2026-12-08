@@ -27,6 +27,8 @@ def decode(line: bytes | str) -> JSON:
 # Message type constants (avoids typos across modules).
 HELLO = "hello"
 WELCOME = "welcome"
+JOIN = "join"
+JOINED = "joined"
 INPUT = "input"
 START = "start"
 STATE = "state"
@@ -34,6 +36,8 @@ EVENT = "event"
 GAME_OVER = "gameover"
 ERROR = "error"
 READY = "ready"
+
+PROTOCOL_VERSION = 1
 
 # Internal server-only control message used by reader threads.
 DISCONNECT = "__disconnect__"

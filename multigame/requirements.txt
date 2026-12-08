@@ -1,2 +1,8 @@
+# Runtime dependency
 pygame>=2.6
+
+# Development / tests
 pytest>=8.0
+
+# Building the single-file .exe (build.bat)
+pyinstaller>=6.0
